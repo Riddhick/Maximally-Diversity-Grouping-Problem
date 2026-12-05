@@ -1,0 +1,3 @@
+local_backups/
+*.ipynb
+__pycache__/

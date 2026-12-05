@@ -13,48 +13,57 @@ RAW_COLS = ["n", "G", "run", "status", "sol_count", "obj", "bound", "gap_pct",
             "runtime", "nodes", "min_div", "max_div", "std_div", "groups"]
 
 
-def solve_mdgp_iqp(D, G, time_limit, threads, mipgap, symbreak, seed=0):
+def solve_mdgp_ilp(D, G, time_limit, threads, mipgap, symbreak, seed=0):
     N = D.shape[0]
     d = D
     model = gp.Model("MDGP1_ILP")
     model.Params.OutputFlag = 0
     model.Params.TimeLimit = time_limit
-    model.Params.NonConvex = 2        # non-convex binary quadratic objective
     model.Params.MIPGap = mipgap
     model.Params.Seed = seed
     if threads:
         model.Params.Threads = threads
 
+    pairs = [(i, j) for i in range(N - 1) for j in range(i + 1, N)]
+
     x = model.addVars(N, G, vtype=GRB.BINARY, name="x")
+    # z_ijg = 1 iff i and j are both in group g; 0 <= z <= 1
+    z = model.addVars(pairs, G, lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name="z")
 
-    # Objective: total within-group diversity
-    obj = gp.quicksum(
-        d[i, j] * x[i, g] * x[j, g]
-        for g in range(G)
-        for i in range(N - 1)
-        for j in range(i + 1, N)
+    # Objective: sum_g sum_{i<j} d_ij * z_ijg
+    model.setObjective(
+        gp.quicksum(d[i, j] * z[i, j, g] for (i, j) in pairs for g in range(G)),
+        GRB.MAXIMIZE,
     )
-    model.setObjective(obj, GRB.MAXIMIZE)
 
-    # Constraint 1: each item i is assigned to exactly one group
+    # Constraint (2): each item i is assigned to exactly one group
     model.addConstrs(
         (gp.quicksum(x[i, g] for g in range(G)) == 1 for i in range(N)),
         name="assign_one_group",
     )
 
-    # Constraint 2: equal group sizes
+    # Constraint (3): equal group sizes
     group_size = N // G
     model.addConstrs(
         (gp.quicksum(x[i, g] for i in range(N)) == group_size for g in range(G)),
         name="equal_group_size",
     )
+    # Constraint (4): x binary -- enforced by vtype=GRB.BINARY
+
+    # Linking constraints between z and x
+    model.addConstrs((z[i, j, g] <= x[i, g] for (i, j) in pairs for g in range(G)),
+                     name="z_le_xi")
+    model.addConstrs((z[i, j, g] <= x[j, g] for (i, j) in pairs for g in range(G)),
+                     name="z_le_xj")
+    model.addConstrs((z[i, j, g] >= x[i, g] + x[j, g] - 1 for (i, j) in pairs for g in range(G)),
+                     name="z_ge_xi_xj")
 
     if symbreak:                      # optional: groups are interchangeable
         model.addConstr(x[0, 0] == 1, name="symbreak")
 
     model.optimize()
 
-    m, n = model, N                   # names used by the result extraction below
+    m, n = model, N
     res = dict(status=m.Status, sol_count=m.SolCount, runtime=m.Runtime,
                nodes=m.NodeCount, obj=np.nan, bound=np.nan, gap_pct=np.nan,
                min_div=np.nan, max_div=np.nan, std_div=np.nan, groups="")
@@ -140,7 +149,7 @@ def main():
                     if (n, G, r) in done:
                         continue
                     _, D = load_instance(n, r, a.outdir)
-                    res = solve_mdgp_iqp(D, G, a.time_limit, a.threads, a.mipgap, a.symbreak)
+                    res = solve_mdgp_ilp(D, G, a.time_limit, a.threads, a.mipgap, a.symbreak)
                     w.writerow({"n": n, "G": G, "run": r, **res})
                     f.flush()
                     print(f"n={n:3d} G={G:2d} run={r:2d} status={res['status']} "
