@@ -225,7 +225,7 @@ def summarize_epsilon(outdir, raw_filename, summary_filename):
             ).mean(),
         })
 
-    result = pd.DataFrame(rows).sort_values(["n", "G"])
+    result = pd.DataFrame(rows).sort_values(["epsilon_fraction", "n", "G"])
     result.to_csv(os.path.join(outdir, summary_filename), index=False)
 
     with pd.option_context("display.width", 250, "display.max_columns", 50):
@@ -255,11 +255,17 @@ def main():
         help="Original, unconstrained MDGP summary used to calculate delta."
     )
     parser.add_argument(
-        "--epsilon-fraction",
+        "--epsilon-fractions",
         type=float,
+        nargs="+",
         choices=[0.10, 0.25, 0.50, 0.75],
-        default=0.25,
-        help="epsilon = epsilon_fraction * delta."
+        default=[0.25],
+        metavar="FRACTION",
+        help=(
+            "One or more epsilon fractions. For example: "
+            "--epsilon-fractions 0.10 0.25 0.50 0.75. "
+            "Each epsilon is calculated as fraction * delta."
+        ),
     )
     parser.add_argument(
         "--raw-output",
@@ -287,83 +293,135 @@ def main():
                 )
 
     baseline_path = os.path.join(args.outdir, args.baseline_summary)
-    epsilon_map, baseline = load_epsilon_values(
-        baseline_path, args.epsilon_fraction
-    )
 
-    print("\nEpsilon values calculated from the original MDGP summary:")
-    print(
-        baseline[["n", "G", "delta", "epsilon"]]
-        .round(6)
-        .to_string(index=False)
-    )
+    # Remove duplicate fractions while preserving the order supplied on the CLI.
+    epsilon_fractions = list(dict.fromkeys(args.epsilon_fractions))
+
+    # Read the original, unconstrained summary only once. This remains the
+    # baseline for every epsilon-fraction experiment.
+    if not os.path.exists(baseline_path):
+        raise FileNotFoundError(
+            f"Baseline summary not found: {baseline_path}\n"
+            "Run the original MDGP code first to generate summary_results_iqp.csv."
+        )
+
+    baseline = pd.read_csv(baseline_path)
+    required = {"n", "G", "avg_min_group_div", "avg_max_group_div"}
+    missing = required.difference(baseline.columns)
+    if missing:
+        raise ValueError(
+            f"{baseline_path} is missing required columns: {sorted(missing)}"
+        )
+
+    baseline["delta"] = (
+        baseline["avg_max_group_div"] - baseline["avg_min_group_div"]
+    ).clip(lower=0)
 
     raw_path = os.path.join(args.outdir, args.raw_output)
     done = set()
 
     if os.path.exists(raw_path):
         previous = pd.read_csv(raw_path)
-        done = set(zip(previous["n"], previous["G"], previous["run"], previous["epsilon_fraction"]))
+        done = {
+            (int(row.n), int(row.G), int(row.run), float(row.epsilon_fraction))
+            for row in previous.itertuples(index=False)
+        }
 
     new_file = not os.path.exists(raw_path)
+
+    print("\nEpsilon-fraction values selected:", epsilon_fractions)
+    print("\nDelta values calculated from the original MDGP summary:")
+    print(
+        baseline[["n", "G", "delta"]]
+        .round(6)
+        .to_string(index=False)
+    )
 
     with open(raw_path, "a", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=RAW_COLS)
         if new_file:
             writer.writeheader()
 
-        for n in args.sizes:
-            for G in args.groups:
-                key = (n, G)
-                if key not in epsilon_map:
-                    raise KeyError(
-                        f"No baseline summary row for n={n}, G={G} in "
-                        f"{baseline_path}."
-                    )
-
-                delta, epsilon = epsilon_map[key]
-                print(
-                    f"\nRunning n={n}, G={G}: "
-                    f"delta={delta:.6f}, epsilon={epsilon:.6f}"
+        # Run every requested epsilon fraction in one script execution.
+        for epsilon_fraction in epsilon_fractions:
+            baseline["epsilon"] = epsilon_fraction * baseline["delta"]
+            epsilon_map = {
+                (int(row["n"]), int(row["G"])): (
+                    float(row["delta"]), float(row["epsilon"])
                 )
+                for _, row in baseline.iterrows()
+            }
 
-                for run in range(1, args.runs + 1):
-                    if (n, G, run, args.epsilon_fraction) in done:
-                        continue
+            print(f"\n{'=' * 72}")
+            print(f"Starting epsilon_fraction = {epsilon_fraction:.2f}")
+            print(f"{'=' * 72}")
+            print(
+                baseline[["n", "G", "delta", "epsilon"]]
+                .round(6)
+                .to_string(index=False)
+            )
 
-                    _, D = load_instance(n, run, args.outdir)
+            for n in args.sizes:
+                for G in args.groups:
+                    key = (n, G)
+                    if key not in epsilon_map:
+                        raise KeyError(
+                            f"No baseline summary row for n={n}, G={G} in "
+                            f"{baseline_path}."
+                        )
 
-                    result = solve_mdgp_iqp_epsilon(
-                        D=D,
-                        G=G,
-                        epsilon=epsilon,
-                        time_limit=args.time_limit,
-                        threads=args.threads,
-                        mipgap=args.mipgap,
-                        symbreak=args.symbreak,
-                    )
-
-                    row = {
-                        "n": n,
-                        "G": G,
-                        "run": run,
-                        "epsilon_fraction": args.epsilon_fraction,
-                        "delta": delta,
-                        "epsilon": epsilon,
-                        **result,
-                    }
-                    writer.writerow(row)
-                    file.flush()
-
+                    delta, epsilon = epsilon_map[key]
                     print(
-                        f"n={n:3d} G={G:2d} run={run:2d} "
-                        f"status={result['status']} "
-                        f"sol_count={result['sol_count']} "
-                        f"obj={result['obj']:.6f} "
-                        f"gap={result['gap_pct']:.3f}% "
-                        f"time={result['runtime']:.1f}s",
-                        flush=True,
+                        f"\nRunning n={n}, G={G}, "
+                        f"epsilon_fraction={epsilon_fraction:.2f}: "
+                        f"delta={delta:.6f}, epsilon={epsilon:.6f}"
                     )
+
+                    for run in range(1, args.runs + 1):
+                        run_key = (n, G, run, float(epsilon_fraction))
+                        if run_key in done:
+                            print(
+                                f"Skipping completed n={n}, G={G}, run={run}, "
+                                f"epsilon_fraction={epsilon_fraction:.2f}",
+                                flush=True,
+                            )
+                            continue
+
+                        _, D = load_instance(n, run, args.outdir)
+
+                        result = solve_mdgp_iqp_epsilon(
+                            D=D,
+                            G=G,
+                            epsilon=epsilon,
+                            time_limit=args.time_limit,
+                            threads=args.threads,
+                            mipgap=args.mipgap,
+                            symbreak=args.symbreak,
+                        )
+
+                        row = {
+                            "n": n,
+                            "G": G,
+                            "run": run,
+                            "epsilon_fraction": epsilon_fraction,
+                            "delta": delta,
+                            "epsilon": epsilon,
+                            **result,
+                        }
+                        writer.writerow(row)
+                        file.flush()
+                        done.add(run_key)
+
+                        print(
+                            f"n={n:3d} G={G:2d} run={run:2d} "
+                            f"epsilon_fraction={epsilon_fraction:.2f} "
+                            f"status={result['status']} "
+                            f"sol_count={result['sol_count']} "
+                            f"obj={result['obj']:.6f} "
+                            f"gap={result['gap_pct']:.3f}% "
+                            f"time={result['runtime']:.1f}s",
+                            flush=True,
+                        )
 
     summarize_epsilon(args.outdir, args.raw_output, args.summary_output)
 
