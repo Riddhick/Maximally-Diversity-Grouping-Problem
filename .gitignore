@@ -1,3 +1,4 @@
 local_backups/
 *.ipynb
 __pycache__/
+.vscode
